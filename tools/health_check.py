@@ -39,7 +39,70 @@ import subprocess
 import sys
 import time
 from datetime import datetime
+from functools import wraps
 from typing import Any, Dict, List, Optional, Tuple
+
+# ---------------------------------------------------------------------------
+# DECORATOR: Retry with exponential backoff
+# ---------------------------------------------------------------------------
+
+def retry_on_failure(
+    max_retries: int = 3,
+    backoff_factor: float = 0.5,
+    exceptions: tuple = (Exception,),
+    retry_codes: tuple = (500, 502, 503, 504),
+) -> callable:
+    """
+    Decorator for retrying functions on transient failures.
+
+    Args:
+        max_retries: Maximum number of retry attempts (default: 3)
+        backoff_factor: Exponential backoff factor (sleep = factor * 2^attempt)
+        exceptions: Tuple of exceptions to catch and retry on
+        retry_codes: HTTP status codes that should trigger a retry (for HTTP checks)
+
+    Returns:
+        Decorated function with retry logic
+    """
+    def decorator(func):
+        @wraps(func)
+        def wrapper(*args, **kwargs):
+            last_exception = None
+            last_result = None
+
+            for attempt in range(max_retries + 1):
+                try:
+                    result = func(*args, **kwargs)
+                    # For HTTP checks, check if the status code should be retried
+                    if isinstance(result, tuple) and len(result) >= 3:
+                        status_code = result[2] if len(result) > 2 else None
+                        if isinstance(status_code, int) and status_code in retry_codes:
+                            if attempt < max_retries:
+                                sleep_time = backoff_factor * (2 ** attempt)
+                                time.sleep(sleep_time)
+                                continue
+                    # Check if result is an Exception
+                    if isinstance(result, Exception):
+                        raise result
+                    return result
+                except exceptions as e:
+                    last_exception = e
+                    if attempt < max_retries:
+                        sleep_time = backoff_factor * (2 ** attempt)
+                        time.sleep(sleep_time)
+                    else:
+                        raise last_exception
+                except Exception as e:
+                    # Unexpected exception - raise immediately
+                    raise e
+
+            # If we get here, something went wrong
+            if last_exception:
+                raise last_exception
+            return last_result
+        return wrapper
+    return decorator
+
 
 # ---------------------------------------------------------------------------
 # CONSTANTS
@@ -65,9 +128,10 @@ MEMORY_THRESHOLD_WARNING = 80
 MEMORY_THRESHOLD_CRITICAL = 90
 
 # ---------------------------------------------------------------------------
-# CHECK FUNCTIONS
+# CHECK FUNCTIONS (with retry decorator)
 # ---------------------------------------------------------------------------
 
+@retry_on_failure(max_retries=3, backoff_factor=0.5, retry_codes=(500, 502, 503, 504))
 def check_http_service(host: str, port: int, path: str, timeout: int) -> Tuple[str, str, int]:
     import http.client
     try:
@@ -93,6 +157,7 @@ def check_http_service(host: str, port: int, path: str, timeout: int) -> Tuple[s
         return "CRITICAL", str(e), 0
 
 
+@retry_on_failure(max_retries=3, backoff_factor=0.5)
 def check_tcp_port(host: str, port: int, timeout: int) -> Tuple[str, str, float]:
     try:
         start = time.time()
@@ -108,6 +173,7 @@ def check_tcp_port(host: str, port: int, timeout: int) -> Tuple[str, str, float]
         return "CRITICAL", str(e), 0
 
 
+@retry_on_failure(max_retries=2, backoff_factor=1.0)
 def check_certificate_expiry(host: str, port: int = 443) -> Tuple[str, str, int]:
     try:
         ctx = ssl.create_default_context()
@@ -130,6 +196,10 @@ def check_certificate_expiry(host: str, port: int = 443) -> Tuple[str, str, int]
     except Exception as e:
         return "WARNING", f"Cannot check: {e}", 0
 
+
+# ---------------------------------------------------------------------------
+# SYSTEM CHECKS (no retry needed - local checks)
+# ---------------------------------------------------------------------------
 
 def check_disk_usage(path: str = "/") -> Tuple[str, str, float]:
     try:
